@@ -6,7 +6,16 @@ Python tasks depend on the stable API in `ts.go`, never on the library directly.
 
 ## Library
 
-- **Chosen library:** `github.com/odvcencio/gotreesitter` v0.20.7 (the brief's *fallback*).
+- **Chosen library:** `github.com/odvcencio/gotreesitter` (the brief's *fallback*), built
+  from a fork for the Haskell grammar. `go.mod` requires v0.56.0 and replaces it with
+  `github.com/mlaine1/gotreesitter v0.0.0-20261124004429-ae75a3480e92`: upstream `main` at
+  `114a356d` (v0.57.0 plus 40 commits) and 17 commits of Haskell grammar and parser
+  recovery fixes (the fork's branch `s1j/combined-next-v4`; see the Haskell grammar
+  below). The replace stays until upstream has those fixes: with upstream v0.58.0, ax
+  misses 189 Haskell declarations in 57 of 407 corpus files that it finds with the fork.
+  The Python, JavaScript and Java grammar blobs are byte-identical in v0.20.7, v0.56.0
+  and the fork (sha256 below), and ax's output on the JavaScript, samber/lo and
+  tidwall/gjson corpora is the same with the fork and with upstream v0.58.0.
 - **Runtime model:** pure-Go, **cgo-free** tree-sitter runtime. No WASM runtime, no
   C toolchain, no shared objects; the parser and grammars are plain Go.
 - **License:** see the module's `LICENSE`.
@@ -44,7 +53,7 @@ transitive dep were removed by `go mod tidy` after the switch.
 - Obtained at runtime via `grammars.PythonLanguage()`, which lazily decodes an
   embedded grammar blob shipped inside the library module.
 - **Embedded blob:** `grammars/grammar_blobs/python.bin` inside
-  `github.com/odvcencio/gotreesitter@v0.20.7`.
+  the library module (identical in v0.20.7, v0.56.0 and the fork).
   - size: 60172 bytes
   - sha256: `cde4a67dc6af6e1232dbbd1eab8618478d1d73727020e8a8002542390a452d37`
   - (This is a record of the upstream module's embedded artifact for auditing; the
@@ -54,12 +63,42 @@ transitive dep were removed by `go mod tidy` after the switch.
   the library's `grammars/python_external_lex_states_gen.go`).
 - **tree-sitter language ABI version:** 15 (`RuntimeLanguageVersion`).
 
+## Haskell grammar
+
+- **Built-in, not vendored.** Obtained at runtime via `grammars.HaskellLanguage()`.
+- **Embedded blob:** `grammars/grammar_blobs/haskell.bin` inside the fork
+  (`ae75a3480e92`).
+  - size: 386351 bytes
+  - sha256: `722fb52a09119bfe77015c295fd2772e4e72a83ebb3a2cfe56b18917032f5243`
+- **Upstream source:** `tree-sitter/tree-sitter-haskell` @ `0975ef72fc3c47b530309ca93937d7d143523628`
+  (`grammars/languages.lock`); MIT. The fork's blob is generated from that commit plus
+  grammar extensions (fork commits `a977de79` and `9eff057e`: Haskell 2010 char literals,
+  multiline strings, arrow notation, or-patterns, namespace wildcards, type syntax in
+  terms, `→` as an operator, and others). The fork's commit messages name the extended
+  grammar's branches (`s1j/grammar-ext` at `65cb52f`, `s1j/grammar-next` at `46d531b`),
+  but those branches are not published: the blob and the ported scanner
+  (`grammars/runtime/haskell_scanner.go`) are public, and the `grammar.js` they were
+  generated from is not.
+- **Fixed in the fork, present in upstream v0.56.0** (each is a test in
+  `ts_haskell_test.go`):
+  - after a class whose method has a value type and two later `data`/`type`
+    declarations, a class or instance with a context was an `ERROR` node, and the
+    earlier class's block ran to the end of the file;
+  - a qualified record pattern inside a cons pattern in a `case` alternative,
+    `(P.C{ P.n = n }:_) -> …`, dropped the module header and everything before it;
+  - a typed-pattern parameter, `f (x :: T) = …`, was misparsed.
+
+  The Haskell extractor's laws still cover the first two shapes: no method is
+  reported at or left of its class's column, and a module whose parse lost its header
+  while the source has a `module ` line is not reported (rather than read as a
+  headerless `Main`).
+
 ## Java grammar
 
 - **Built-in, not vendored.** Obtained at runtime via `grammars.JavaLanguage()`, which
   lazily decodes an embedded grammar blob shipped inside the library module.
 - **Embedded blob:** `grammars/grammar_blobs/java.bin` inside
-  `github.com/odvcencio/gotreesitter@v0.20.7`.
+  the library module (identical in v0.20.7, v0.56.0 and the fork).
   - size: 46587 bytes
   - sha256: `530c7257b13e1ce356edd251cac347b5e41f04f74343473c72f43bf1177ffa9c`
   - (Record of the upstream module's embedded artifact for auditing; the blob lives in
