@@ -1,5 +1,18 @@
 # Changelog
 
+## Unreleased
+
+- The tree-sitter layer (`internal/ts`) gains the Haskell grammar (`ts.Haskell`)
+  and `Node.NamedChildrenWithFields`, `IsError`, `StartByte`, `EndByte` and
+  `EndCol`. No extractor uses them yet.
+- gotreesitter comes from a fork (`replace` in `go.mod`,
+  `github.com/mlaine1/gotreesitter`, tag `s1j-haskell-v4`): upstream v0.57.0
+  plus later upstream commits, plus Haskell grammar fixes and parser-runtime
+  fixes found here (among them a JavaScript regression since v0.21, truncated
+  trees, empty roots that hid errors), until they are upstream. Every language
+  is at parity or better on valid source. Provenance, including what of the
+  fork's Haskell grammar is not published, is in `internal/ts/provenance.md`.
+
 ## v0.27.0
 
 - `ax publish` gains target flags `--npm --mvn --pypi --go` (and `--cargo`,
