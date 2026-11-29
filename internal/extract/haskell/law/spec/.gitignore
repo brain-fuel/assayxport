@@ -1,0 +1,15 @@
+bin/
+lawtests/**
+!lawtests/go.mod
+!lawtests/go.sum
+!lawtests/native/
+!lawtests/native/**
+!lawtests/assayxport/
+!lawtests/assayxport/haskell/
+!lawtests/assayxport/haskell/adapter.go
+!lawtests/assayxport/haskell/extract/
+!lawtests/assayxport/haskell/extract/laws/
+!lawtests/assayxport/haskell/extract/laws/adapter.go
+!lawtests/assayxport/haskell/policy/
+!lawtests/assayxport/haskell/policy/adapter.go
+.lawspec/
