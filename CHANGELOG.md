@@ -1,5 +1,22 @@
 # Changelog
 
+## Unreleased
+
+- `ax publish --npm` uploads every missing package first, in order, and then
+  waits for all of them together. Before, it waited about 30 s after each
+  upload and aborted the whole npm run if one was not yet visible, so a large
+  package left the later ones unpublished. The wait now lasts up to 10 minutes,
+  polling at intervals that grow from 2 s to 30 s. `AX_NPM_VISIBLE_TIMEOUT`
+  (for example `20m`, or `1200` seconds) changes the limit. Only the packages
+  still not visible at the end fail, together, with `NPM_PUBLISH_UNVERIFIED`.
+- An npm upload is recorded as `uploaded` in
+  `.assayxport/releases/<version>.npm.json` as soon as `npm publish`
+  succeeds. A rerun waits for it instead of uploading the same version again,
+  which npm refuses, and records it as published once the registry serves it.
+- The version check (`GET <registry>/<name>/<version>`) sends
+  `Cache-Control: no-cache`, so a cached 404 from before an upload is not
+  served back.
+
 ## v0.27.0
 
 - `ax publish` gains target flags `--npm --mvn --pypi --go` (and `--cargo`,

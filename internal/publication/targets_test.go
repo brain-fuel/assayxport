@@ -26,10 +26,10 @@ import (
 
 func fastPolling(t *testing.T) {
 	t.Helper()
-	npmDelay, npmTries, pyDelay, pyTries := npmPollDelay, npmPollAttempts, pypiPollDelay, pypiPollAttempts
-	npmPollDelay, npmPollAttempts, pypiPollDelay, pypiPollAttempts = time.Millisecond, 3, time.Millisecond, 3
+	npmDelay, npmMax, npmTimeout, pyDelay, pyTries := npmPollDelay, npmPollMax, npmVisibleTimeout, pypiPollDelay, pypiPollAttempts
+	npmPollDelay, npmPollMax, npmVisibleTimeout, pypiPollDelay, pypiPollAttempts = time.Millisecond, time.Millisecond, 20*time.Millisecond, time.Millisecond, 3
 	t.Cleanup(func() {
-		npmPollDelay, npmPollAttempts, pypiPollDelay, pypiPollAttempts = npmDelay, npmTries, pyDelay, pyTries
+		npmPollDelay, npmPollMax, npmVisibleTimeout, pypiPollDelay, pypiPollAttempts = npmDelay, npmMax, npmTimeout, pyDelay, pyTries
 	})
 }
 
@@ -37,7 +37,7 @@ func fastPolling(t *testing.T) {
 // what it sets, and points HOME at an empty directory.
 func isolateCredentials(t *testing.T) string {
 	t.Helper()
-	for _, name := range []string{"NPM_TOKEN", "PYPI_API_TOKEN", "TWINE_PASSWORD", "TWINE_USERNAME", "AX_NPM_REGISTRY_URL", "AX_PYPI_URL", "AX_PYPI_JSON_URL"} {
+	for _, name := range []string{"NPM_TOKEN", "PYPI_API_TOKEN", "TWINE_PASSWORD", "TWINE_USERNAME", "AX_NPM_REGISTRY_URL", "AX_NPM_VISIBLE_TIMEOUT", "AX_PYPI_URL", "AX_PYPI_JSON_URL"} {
 		t.Setenv(name, "")
 	}
 	home := t.TempDir()
@@ -99,6 +99,10 @@ type npmFixture struct {
 	mu                     sync.Mutex
 	preexisting            map[string]string // name -> integrity already on the registry
 	gets                   []string
+	visibleAfter           time.Duration // how long an upload stays invisible
+	hidden                 bool          // uploads never become visible
+	cacheHeaders           []string      // each GET's Cache-Control
+	seenWithAllUploaded    []bool        // per 200 for an upload: were all uploads done?
 }
 
 func newNPMFixture(t *testing.T) *npmFixture {
@@ -114,12 +118,20 @@ func newNPMFixture(t *testing.T) *npmFixture {
 		f.mu.Lock()
 		defer f.mu.Unlock()
 		f.gets = append(f.gets, r.URL.EscapedPath())
+		f.cacheHeaders = append(f.cacheHeaders, r.Header.Get("Cache-Control"))
 		name := strings.TrimSuffix(strings.TrimPrefix(r.URL.Path, "/"), "/1.2.3")
 		if integrity, ok := f.preexisting[name]; ok {
 			_ = json.NewEncoder(w).Encode(map[string]any{"dist": map[string]string{"integrity": integrity}})
 			return
 		}
-		if _, err := os.Stat(filepath.Join(f.markers, files[name])); err == nil {
+		if info, err := os.Stat(filepath.Join(f.markers, files[name])); err == nil && !f.hidden && time.Since(info.ModTime()) >= f.visibleAfter {
+			all := true
+			for _, file := range files {
+				if _, err := os.Stat(filepath.Join(f.markers, file)); err != nil {
+					all = false
+				}
+			}
+			f.seenWithAllUploaded = append(f.seenWithAllUploaded, all)
 			_ = json.NewEncoder(w).Encode(map[string]any{"dist": map[string]string{"integrity": integrityOf(f.data[name])}})
 			return
 		}
@@ -221,6 +233,96 @@ func TestNPMPublishVerificationFailureIsReported(t *testing.T) {
 	err := f.target(t, TargetOptions{}).Publish(context.Background(), nil)
 	if errorCode(err) != "NPM_PUBLISH_UNVERIFIED" {
 		t.Fatalf("err = %v", err)
+	}
+}
+
+// A registry that shows each upload only some polls after it: ax uploads
+// both packages before it waits, waits past several polls, and asks past any
+// cache.
+func TestNPMUploadsEveryPackageThenWaitsForAll(t *testing.T) {
+	f := newNPMFixture(t)
+	t.Setenv("NPM_TOKEN", "x")
+	f.visibleAfter = 60 * time.Millisecond
+	npmPollDelay, npmPollMax, npmVisibleTimeout = 5*time.Millisecond, 10*time.Millisecond, 5*time.Second
+	var messages []string
+	err := f.target(t, TargetOptions{}).Publish(context.Background(), func(m string) { messages = append(messages, m) })
+	if err != nil {
+		t.Fatalf("err = %v\nprogress: %v", err, messages)
+	}
+	log, _ := os.ReadFile(f.logFile)
+	if strings.Count(string(log), "args:") != 2 {
+		t.Fatalf("npm log:\n%s", log)
+	}
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if len(f.seenWithAllUploaded) == 0 || !f.seenWithAllUploaded[0] {
+		t.Fatalf("a package was waited for before every upload was done: %v", f.seenWithAllUploaded)
+	}
+	// One check per package before uploading, then more than one poll each.
+	if len(f.gets) < 2+4 {
+		t.Fatalf("only %d GETs: the wait did not outlast one poll: %v", len(f.gets), f.gets)
+	}
+	for _, header := range f.cacheHeaders {
+		if header != "no-cache" {
+			t.Fatalf("Cache-Control = %q, want no-cache", header)
+		}
+	}
+	state, _ := os.ReadFile(targetStatePath(f.root, "1.2.3", "npm"))
+	if strings.Contains(string(state), `"uploaded"`) || !strings.Contains(string(state), "acme-cli@1.2.3") {
+		t.Fatalf("state = %s", state)
+	}
+	if want := []string{"publishing @acme/core@1.2.3", "@acme/core@1.2.3 uploaded", "publishing acme-cli@1.2.3", "acme-cli@1.2.3 uploaded"}; len(messages) < 4 || strings.Join(messages[:4], "|") != strings.Join(want, "|") {
+		t.Fatalf("progress = %v", messages)
+	}
+}
+
+// Uploads the registry never shows fail together, after the limit, and stay
+// recorded as uploaded: a rerun waits for them and never uploads them again.
+func TestNPMRerunWaitsForUploadsWithoutUploadingAgain(t *testing.T) {
+	f := newNPMFixture(t)
+	t.Setenv("NPM_TOKEN", "x")
+	f.hidden = true
+	err := f.target(t, TargetOptions{}).Publish(context.Background(), nil)
+	if errorCode(err) != "NPM_PUBLISH_UNVERIFIED" || !strings.Contains(err.Error(), "@acme/core@1.2.3, acme-cli@1.2.3") {
+		t.Fatalf("err = %v", err)
+	}
+	log, _ := os.ReadFile(f.logFile)
+	if strings.Count(string(log), "args:") != 2 {
+		t.Fatalf("both packages are not uploaded before the failure:\n%s", log)
+	}
+	state, _ := os.ReadFile(targetStatePath(f.root, "1.2.3", "npm"))
+	if !strings.Contains(string(state), `"uploaded"`) {
+		t.Fatalf("state = %s", state)
+	}
+	f.mu.Lock()
+	f.hidden = false
+	f.mu.Unlock()
+	results, err := RunTargets(context.Background(), []Target{f.target(t, TargetOptions{})}, nil)
+	if err != nil || results[0].Status != "published" {
+		t.Fatalf("rerun results = %+v err = %v", results, err)
+	}
+	if after, _ := os.ReadFile(f.logFile); string(after) != string(log) {
+		t.Fatalf("the rerun uploaded again:\n%s", after)
+	}
+	state, _ = os.ReadFile(targetStatePath(f.root, "1.2.3", "npm"))
+	if strings.Contains(string(state), `"uploaded"`) {
+		t.Fatalf("state after the rerun = %s", state)
+	}
+}
+
+func TestNPMVisibleTimeoutSetting(t *testing.T) {
+	isolateCredentials(t)
+	for raw, want := range map[string]time.Duration{"": npmVisibleTimeout, "15m": 15 * time.Minute, "900": 900 * time.Second} {
+		t.Setenv("AX_NPM_VISIBLE_TIMEOUT", raw)
+		if got, err := visibleTimeout(); err != nil || got != want {
+			t.Errorf("%q: %v %v, want %v", raw, got, err, want)
+		}
+	}
+	for _, raw := range []string{"soon", "-5m", "0"} {
+		t.Setenv("AX_NPM_VISIBLE_TIMEOUT", raw)
+		if _, err := visibleTimeout(); errorCode(err) != "NPM_VISIBLE_TIMEOUT_INVALID" {
+			t.Errorf("%q: err = %v", raw, err)
+		}
 	}
 }
 

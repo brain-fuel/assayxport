@@ -288,6 +288,9 @@ type targetState struct {
 	Target  string            `json:"target"`
 	Version string            `json:"version"`
 	Items   map[string]string `json:"items"`
+	// Uploaded holds what was sent but not yet seen on the registry (npm),
+	// so that a rerun waits for it rather than sending it again.
+	Uploaded map[string]string `json:"uploaded,omitempty"`
 }
 
 func targetStatePath(root, version, target string) string {
@@ -333,7 +336,35 @@ func recordItem(root string, cfg Config, target, key, digest string) error {
 	}
 	state.Target, state.Version = target, cfg.Version
 	state.Items[key] = digest
+	delete(state.Uploaded, key)
 	return writeTargetState(path, state)
+}
+
+// recordUploaded saves one item that was sent and is not yet seen published.
+func recordUploaded(root string, cfg Config, target, key, digest string) error {
+	path := targetStatePath(root, cfg.Version, target)
+	state, err := readTargetState(path)
+	if err != nil {
+		return err
+	}
+	state.Target, state.Version = target, cfg.Version
+	if state.Uploaded == nil {
+		state.Uploaded = map[string]string{}
+	}
+	state.Uploaded[key] = digest
+	return writeTargetState(path, state)
+}
+
+// uploadedItems returns the items recorded as sent and not yet seen.
+func uploadedItems(root string, cfg Config, target string) (map[string]string, error) {
+	state, err := readTargetState(targetStatePath(root, cfg.Version, target))
+	if err != nil {
+		return nil, err
+	}
+	if state.Uploaded == nil {
+		return map[string]string{}, nil
+	}
+	return state.Uploaded, nil
 }
 
 // mavenTarget wraps the Central flow unchanged: prepare the signed bundle,

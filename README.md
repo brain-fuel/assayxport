@@ -443,6 +443,13 @@ tag_prefix = "hosts/go/"                     # optional: ax creates and pushes t
 | `--go` | none (git uses your own credentials) | origin's tag peels to `HEAD`, and the module proxy and pkg.go.dev serve `v<version>` | with `tag_prefix`: create annotated `<prefix>v<version>` at `v<version>^{}` if missing, push only that tag (never forced), then verify; without it, verify only |
 | `--cargo` | n/a | n/a | registered, fails with `[TARGET_NOT_IMPLEMENTED]` |
 
+`--npm` uploads every missing package in the listed order, then waits for all
+of them together until the registry serves each one, up to 10 minutes
+(`AX_NPM_VISIBLE_TIMEOUT`, for example `20m`). Each upload is recorded as
+`uploaded` as soon as `npm publish` succeeds. Packages still not visible at the
+end fail together with `NPM_PUBLISH_UNVERIFIED`, and a rerun waits for them
+without uploading them again.
+
 Missing credentials are `NPM_CREDENTIALS_MISSING` and
 `PYPI_CREDENTIALS_MISSING`, plus the Central codes. A credential file that
 holds a literal secret must be readable only by you (mode 0600) on Unix; on

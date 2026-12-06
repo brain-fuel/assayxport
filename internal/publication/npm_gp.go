@@ -21,6 +21,7 @@ import (
 	"path/filepath"
 	"regexp"
 	"runtime"
+	"strconv"
 	"strings"
 	"time"
 )
@@ -29,12 +30,32 @@ import (
 // AX_NPM_REGISTRY_URL says otherwise.
 const NPMRegistry = "https://registry.npmjs.org"
 
-// npmPollDelay and npmPollAttempts bound how long a fresh publish may take
-// to show up in the registry's version document.
+// After the uploads, ax waits for the registry to serve every uploaded
+// version: first after npmPollDelay, each wait half again as long as the
+// last, never longer than npmPollMax, for npmVisibleTimeout in all
+// (AX_NPM_VISIBLE_TIMEOUT overrides it). npm says a fresh package "may take a
+// few minutes to become available"; a large one often takes more than one.
 var (
-	npmPollDelay    = 2 * time.Second
-	npmPollAttempts = 15
+	npmPollDelay      = 2 * time.Second
+	npmPollMax        = 30 * time.Second
+	npmVisibleTimeout = 10 * time.Minute
 )
+
+// visibleTimeout is AX_NPM_VISIBLE_TIMEOUT, a Go duration ("15m") or whole
+// seconds ("900"), else npmVisibleTimeout.
+func visibleTimeout() (time.Duration, error) {
+	raw := strings.TrimSpace(os.Getenv("AX_NPM_VISIBLE_TIMEOUT"))
+	if raw == "" {
+		return npmVisibleTimeout, nil
+	}
+	if d, err := time.ParseDuration(raw); err == nil && d > 0 {
+		return d, nil
+	}
+	if n, err := strconv.Atoi(raw); err == nil && n > 0 {
+		return time.Duration(n) * time.Second, nil
+	}
+	return 0, Issue{"NPM_VISIBLE_TIMEOUT_INVALID", fmt.Sprintf("AX_NPM_VISIBLE_TIMEOUT %q is not a positive duration", raw), "Set it to a duration such as 15m, or to whole seconds such as 900."}
+}
 
 type npmPackage struct {
 	Name, Path, Tag string
@@ -141,6 +162,9 @@ func (t *npmTarget) Validate(cfg Config) []Issue {
 		if name != pkg.Name || (cfg.Version != "" && version != cfg.Version) {
 			issues = append(issues, Issue{"NPM_TARBALL_MISMATCH", fmt.Sprintf("%s holds %s@%s but the release expects %s@%s", pkg.Path, name, version, pkg.Name, cfg.Version), "Rebuild the tarball for this release, or correct the package name or version."})
 		}
+	}
+	if _, err := visibleTimeout(); err != nil {
+		issues = append(issues, issueFromError(err))
 	}
 	if _, err := exec.LookPath("npm"); err != nil {
 		issues = append(issues, Issue{"NPM_CLI_MISSING", "the npm command is not on PATH", "Install Node.js and npm; ax publishes through `npm publish` so web login and one-time passwords work at your terminal."})
@@ -305,6 +329,9 @@ func (t *npmTarget) check(ctx context.Context, pkg npmPackage) (npmCheck, error)
 		return npmMissing, err
 	}
 	req.Header.Set("Accept", "application/json")
+	// Ask past any cache: a CDN may still serve the 404 from before an upload.
+	req.Header.Set("Cache-Control", "no-cache")
+	req.Header.Set("Pragma", "no-cache")
 	if t.token != "" {
 		req.Header.Set("Authorization", "Bearer "+t.token)
 	}
@@ -335,6 +362,15 @@ func (t *npmTarget) check(ctx context.Context, pkg npmPackage) (npmCheck, error)
 }
 
 func (t *npmTarget) Published(ctx context.Context) (TargetState, error) {
+	// An upload still waiting to be seen is finished by Publish, which
+	// records it.
+	uploaded, err := uploadedItems(t.root, t.cfg, "npm")
+	if err != nil {
+		return TargetState{}, err
+	}
+	if len(uploaded) > 0 {
+		return TargetState{}, nil
+	}
 	for _, pkg := range t.pkgs {
 		state, err := t.check(ctx, pkg)
 		if err != nil {
@@ -347,11 +383,20 @@ func (t *npmTarget) Published(ctx context.Context) (TargetState, error) {
 	return TargetState{Done: true, Detail: fmt.Sprintf("%d package(s) match the registry", len(t.pkgs))}, nil
 }
 
+// Publish uploads every package that is missing, in order and without
+// waiting between them, then waits for all of them at once. An upload is
+// recorded (".assayxport/releases/<version>.npm.json", "uploaded") as soon as
+// `npm publish` succeeds, so a rerun waits for it instead of uploading the
+// same version again, which npm refuses.
 func (t *npmTarget) Publish(ctx context.Context, progress Progress) error {
 	report := func(message string) {
 		if progress != nil {
 			progress(message)
 		}
+	}
+	timeout, err := visibleTimeout()
+	if err != nil {
+		return err
 	}
 	// Look at every package first, so a mismatch anywhere stops the run
 	// before the first upload.
@@ -363,11 +408,15 @@ func (t *npmTarget) Publish(ctx context.Context, progress Progress) error {
 		}
 		states[i] = state
 	}
+	uploaded, err := uploadedItems(t.root, t.cfg, "npm")
+	if err != nil {
+		return err
+	}
+	waiting := []npmPackage{}
 	for i, pkg := range t.pkgs {
-		state, err := states[i], error(nil)
 		key := pkg.Name + "@" + t.cfg.Version
 		integrity, _, _ := t.integrity(pkg)
-		if state == npmSame {
+		if states[i] == npmSame {
 			report(key + " is already published with the same contents; skipped")
 			t.lines = append(t.lines, "npm "+key+": already published")
 			if err = recordItem(t.root, t.cfg, "npm", key, integrity); err != nil {
@@ -375,20 +424,22 @@ func (t *npmTarget) Publish(ctx context.Context, progress Progress) error {
 			}
 			continue
 		}
+		if uploaded[key] == integrity {
+			report(key + " was uploaded by an earlier run; waiting for it, not uploading it again")
+			waiting = append(waiting, pkg)
+			continue
+		}
 		report("publishing " + key)
 		if err = t.runNPM(ctx, pkg); err != nil {
 			return err
 		}
-		if err = t.await(ctx, pkg); err != nil {
+		if err = recordUploaded(t.root, t.cfg, "npm", key, integrity); err != nil {
 			return err
 		}
-		if err = recordItem(t.root, t.cfg, "npm", key, integrity); err != nil {
-			return err
-		}
-		t.lines = append(t.lines, "npm "+key+": published")
-		report(key + " is live on the registry")
+		report(key + " uploaded")
+		waiting = append(waiting, pkg)
 	}
-	return nil
+	return t.awaitAll(ctx, waiting, timeout, report)
 }
 
 // runNPM runs `npm publish` with the terminal attached, so web login and
@@ -413,23 +464,57 @@ func (t *npmTarget) runNPM(ctx context.Context, pkg npmPackage) error {
 	return nil
 }
 
-// await waits for the registry to serve the tarball that was just published.
-func (t *npmTarget) await(ctx context.Context, pkg npmPackage) error {
-	for attempt := 1; ; attempt++ {
-		state, err := t.check(ctx, pkg)
-		if err != nil {
-			return err
+// awaitAll waits until the registry serves every package in pkgs, or until
+// timeout has passed, polling those not yet seen. Each one seen is recorded
+// as published; those never seen fail together, and stay recorded as
+// uploaded so that a rerun goes on waiting for them.
+func (t *npmTarget) awaitAll(ctx context.Context, pkgs []npmPackage, timeout time.Duration, report func(string)) error {
+	if len(pkgs) == 0 {
+		return nil
+	}
+	deadline := time.Now().Add(timeout)
+	delay := npmPollDelay
+	for {
+		pending := []npmPackage{}
+		for _, pkg := range pkgs {
+			state, err := t.check(ctx, pkg)
+			if err != nil {
+				return err
+			}
+			if state != npmSame {
+				pending = append(pending, pkg)
+				continue
+			}
+			key := pkg.Name + "@" + t.cfg.Version
+			integrity, _, _ := t.integrity(pkg)
+			if err = recordItem(t.root, t.cfg, "npm", key, integrity); err != nil {
+				return err
+			}
+			t.lines = append(t.lines, "npm "+key+": published")
+			report(key + " is live on the registry")
 		}
-		if state == npmSame {
+		pkgs = pending
+		if len(pkgs) == 0 {
 			return nil
 		}
-		if attempt >= npmPollAttempts {
-			return Issue{"NPM_PUBLISH_UNVERIFIED", fmt.Sprintf("%s@%s is not visible on %s after `npm publish` succeeded", pkg.Name, t.cfg.Version, t.registry()), "Wait a minute and rerun `ax publish --npm`; it verifies and skips what is live."}
+		wait := delay
+		if remaining := time.Until(deadline); remaining <= 0 {
+			keys := []string{}
+			for _, pkg := range pkgs {
+				keys = append(keys, pkg.Name+"@"+t.cfg.Version)
+			}
+			return Issue{"NPM_PUBLISH_UNVERIFIED", fmt.Sprintf("%s not visible on %s %s after `npm publish` succeeded", strings.Join(keys, ", "), t.registry(), timeout), "Wait a few minutes and rerun `ax publish --npm`: it waits for what was uploaded, without uploading it again, and skips what is live. AX_NPM_VISIBLE_TIMEOUT sets the wait (for example 20m)."}
+		} else if wait > remaining {
+			wait = remaining
 		}
+		report(fmt.Sprintf("waiting for %d package(s) to appear on the registry", len(pkgs)))
 		select {
 		case <-ctx.Done():
 			return ctx.Err()
-		case <-time.After(npmPollDelay):
+		case <-time.After(wait):
+		}
+		if delay = delay * 3 / 2; delay > npmPollMax {
+			delay = npmPollMax
 		}
 	}
 }
