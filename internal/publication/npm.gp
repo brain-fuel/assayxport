@@ -311,9 +311,14 @@ func (t *npmTarget) Publish(ctx context.Context, progress Progress) error {
 			continue
 		}
 		report("publishing " + key)
-		if err = t.runNPM(ctx, pkg); err != nil { return err }
+		already, err := t.runNPM(ctx, pkg)
+		if err != nil { return err }
 		if err = recordUploaded(t.root, t.cfg, "npm", key, integrity); err != nil { return err }
-		report(key + " uploaded")
+		if already {
+			report(key + " was already uploaded (npm refused it again); waiting for it")
+		} else {
+			report(key + " uploaded")
+		}
 		waiting = append(waiting, pkg)
 	}
 	return t.awaitAll(ctx, waiting, timeout, report)
@@ -321,23 +326,50 @@ func (t *npmTarget) Publish(ctx context.Context, progress Progress) error {
 
 // runNPM runs `npm publish` with the terminal attached, so web login and
 // one-time-password prompts work. A token reaches npm through its
-// environment only; nothing is written to disk.
-func (t *npmTarget) runNPM(ctx context.Context, pkg npmPackage) error {
+// environment only; nothing is written to disk. It reports already when npm
+// refuses the version because an earlier upload of it is staged or published
+// but not yet served (E409, or E403 over a published version), as happens
+// after a run that did not record its upload. The caller then waits for the
+// version instead; check fails with NPM_VERSION_MISMATCH once it is served if
+// its contents differ.
+func (t *npmTarget) runNPM(ctx context.Context, pkg npmPackage) (already bool, err error) {
 	file, _ := safePath(t.root, pkg.Path)
 	args := []string{"publish", file, "--access", "public", "--registry", t.registry()}
 	if pkg.Tag != "" { args = append(args, "--tag", pkg.Tag) }
 	cmd := exec.CommandContext(ctx, "npm", args...)
 	cmd.Dir = t.root
-	cmd.Stdin, cmd.Stdout, cmd.Stderr = os.Stdin, os.Stdout, os.Stderr
+	var errText tailBuffer
+	cmd.Stdin, cmd.Stdout, cmd.Stderr = os.Stdin, os.Stdout, io.MultiWriter(os.Stderr, &errText)
 	cmd.Env = os.Environ()
 	if t.tokenSource == "NPM_TOKEN" && t.token != "" {
 		cmd.Env = append(cmd.Env, "NPM_TOKEN="+t.token, "npm_config_//"+registryHostPath(t.registry())+"/:_authToken="+t.token)
 	}
 	if err := cmd.Run(); err != nil {
-		return Issue{"NPM_PUBLISH_FAILED", fmt.Sprintf("`npm publish` of %s@%s failed: %v", pkg.Name, t.cfg.Version, err), "Fix the npm error shown above and rerun `ax publish --npm`; packages already published are skipped."}
+		if npmAlreadyUploaded(errText.String()) { return true, nil }
+		return false, Issue{"NPM_PUBLISH_FAILED", fmt.Sprintf("`npm publish` of %s@%s failed: %v", pkg.Name, t.cfg.Version, err), "Fix the npm error shown above and rerun `ax publish --npm`; packages already published are skipped."}
 	}
-	return nil
+	return false, nil
 }
+
+// npmAlreadyUploaded reports whether npm's error output says the version was
+// uploaded before.
+func npmAlreadyUploaded(text string) bool {
+	text = strings.ToLower(text)
+	return strings.Contains(text, "previously staged version") ||
+		strings.Contains(text, "cannot publish over the previously published version") ||
+		strings.Contains(text, "cannot publish over previously published version")
+}
+
+// tailBuffer keeps the last 64 KiB written to it.
+type tailBuffer struct{ data []byte }
+
+func (b *tailBuffer) Write(p []byte) (int, error) {
+	b.data = append(b.data, p...)
+	if over := len(b.data) - 64<<10; over > 0 { b.data = b.data[over:] }
+	return len(p), nil
+}
+
+func (b *tailBuffer) String() string { return string(b.data) }
 
 // awaitAll waits until the registry serves every package in pkgs, or until
 // timeout has passed, polling those not yet seen. Each one seen is recorded

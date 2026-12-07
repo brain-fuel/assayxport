@@ -13,6 +13,12 @@
   `.assayxport/releases/<version>.npm.json` as soon as `npm publish`
   succeeds. A rerun waits for it instead of uploading the same version again,
   which npm refuses, and records it as published once the registry serves it.
+- When npm refuses an upload because that version is already staged or
+  published (`E409 Cannot publish over previously staged version`, or `E403`
+  over a published version), as after a v0.27.0 run that did not record its
+  upload, `ax publish --npm` waits for it like any other upload instead of
+  failing. If the registry then serves different contents, it fails with
+  `NPM_VERSION_MISMATCH`.
 - The version check (`GET <registry>/<name>/<version>`) sends
   `Cache-Control: no-cache`, so a cached 404 from before an upload is not
   served back.

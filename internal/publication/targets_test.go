@@ -74,6 +74,7 @@ func integrityOf(data []byte) string {
 
 // fakeNPM puts an `npm` shell script on PATH. It records its arguments and
 // the NPM_TOKEN it saw, and marks the tarball (second argument) published.
+// With FAKE_NPM_FAIL set it prints that to stderr and fails instead.
 func fakeNPM(t *testing.T) (logFile, markers string) {
 	t.Helper()
 	if runtime.GOOS == "windows" {
@@ -81,7 +82,7 @@ func fakeNPM(t *testing.T) (logFile, markers string) {
 	}
 	dir, markers := t.TempDir(), t.TempDir()
 	logFile = filepath.Join(t.TempDir(), "npm.log")
-	script := "#!/bin/sh\necho \"args: $*\" >> \"$FAKE_NPM_LOG\"\necho \"token: $NPM_TOKEN\" >> \"$FAKE_NPM_LOG\"\ntouch \"$FAKE_NPM_MARKERS/$(basename \"$2\")\"\n"
+	script := "#!/bin/sh\necho \"args: $*\" >> \"$FAKE_NPM_LOG\"\necho \"token: $NPM_TOKEN\" >> \"$FAKE_NPM_LOG\"\nif [ -n \"$FAKE_NPM_FAIL\" ]; then echo \"$FAKE_NPM_FAIL\" >&2; exit 1; fi\ntouch \"$FAKE_NPM_MARKERS/$(basename \"$2\")\"\n"
 	if err := os.WriteFile(filepath.Join(dir, "npm"), []byte(script), 0o755); err != nil {
 		t.Fatal(err)
 	}
@@ -307,6 +308,47 @@ func TestNPMRerunWaitsForUploadsWithoutUploadingAgain(t *testing.T) {
 	state, _ = os.ReadFile(targetStatePath(f.root, "1.2.3", "npm"))
 	if strings.Contains(string(state), `"uploaded"`) {
 		t.Fatalf("state after the rerun = %s", state)
+	}
+}
+
+// v0.27.0 uploaded without recording it, so a rerun uploads again and npm
+// refuses: that refusal means "wait for it", not a failure.
+func TestNPMWaitsForAVersionNPMSaysIsAlreadyUploaded(t *testing.T) {
+	for _, refusal := range []string{
+		"npm error code E409\nnpm error 409 Conflict - PUT https://registry.npmjs.org/x - Cannot publish over previously staged version",
+		"npm error code E403\nnpm error 403 Forbidden - You cannot publish over the previously published versions: 1.2.3.",
+	} {
+		f := newNPMFixture(t)
+		t.Setenv("NPM_TOKEN", "x")
+		f.visibleAfter = 60 * time.Millisecond
+		npmPollDelay, npmPollMax, npmVisibleTimeout = 5*time.Millisecond, 10*time.Millisecond, 5*time.Second
+		for _, file := range []string{"acme-core-1.2.3.tgz", "acme-cli-1.2.3.tgz"} {
+			if err := os.WriteFile(filepath.Join(f.markers, file), nil, 0o644); err != nil {
+				t.Fatal(err)
+			}
+		}
+		t.Setenv("FAKE_NPM_FAIL", refusal)
+		results, err := RunTargets(context.Background(), []Target{f.target(t, TargetOptions{})}, nil)
+		if err != nil || results[0].Status != "published" {
+			t.Fatalf("%s: results = %+v err = %v", refusal, results, err)
+		}
+		state, _ := os.ReadFile(targetStatePath(f.root, "1.2.3", "npm"))
+		if strings.Contains(string(state), `"uploaded"`) || !strings.Contains(string(state), "acme-cli@1.2.3") {
+			t.Fatalf("state = %s", state)
+		}
+	}
+}
+
+func TestNPMOtherPublishErrorsStillFail(t *testing.T) {
+	f := newNPMFixture(t)
+	t.Setenv("NPM_TOKEN", "x")
+	t.Setenv("FAKE_NPM_FAIL", "npm error code E401\nnpm error 401 Unauthorized")
+	err := f.target(t, TargetOptions{}).Publish(context.Background(), nil)
+	if errorCode(err) != "NPM_PUBLISH_FAILED" {
+		t.Fatalf("err = %v", err)
+	}
+	if uploaded, _ := uploadedItems(f.root, f.cfg, "npm"); len(uploaded) != 0 {
+		t.Fatalf("a failed upload is recorded as uploaded: %v", uploaded)
 	}
 }
 

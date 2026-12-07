@@ -448,7 +448,10 @@ of them together until the registry serves each one, up to 10 minutes
 (`AX_NPM_VISIBLE_TIMEOUT`, for example `20m`). Each upload is recorded as
 `uploaded` as soon as `npm publish` succeeds. Packages still not visible at the
 end fail together with `NPM_PUBLISH_UNVERIFIED`, and a rerun waits for them
-without uploading them again.
+without uploading them again. If npm refuses an upload because the version is
+already staged or published (`E409`, or `E403` over a published version), ax
+waits for it the same way; different contents then fail with
+`NPM_VERSION_MISMATCH`.
 
 Missing credentials are `NPM_CREDENTIALS_MISSING` and
 `PYPI_CREDENTIALS_MISSING`, plus the Central codes. A credential file that
