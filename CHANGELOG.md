@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## v0.27.1
 
 - `ax publish --npm` uploads every missing package first, in order, and then
   waits for all of them together. Before, it waited about 30 s after each
